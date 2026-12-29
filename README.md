@@ -13,9 +13,10 @@ duplicates, impossible trips, and the occasional broken month.
 - **12 data-quality rules**: bad rows go to a quarantine table with the reasons, never silently dropped
 - **Quality gates**: a batch that looks broken stops the run before it reaches silver or gold
 - **Idempotent**: rerunning a month replaces it, so reruns never double-count
+- **Incremental with Auto Loader**: a scheduled run processes only files that are new since the last success
 - **Reconciliation**: gold has to add up to silver, or the run fails
 - **Every check logged** to a `dq_results` table, so quality can be tracked over time
-- **Tested**: 9 tests on fake files with known problems planted, run by GitHub Actions on every push
+- **Tested**: 13 tests on fake files with known problems planted, run by GitHub Actions on every push
 
 <!-- TODO after running on real data: add 2-3 lines with real numbers, e.g.
 "On January-March 2024 (X million trips), the pipeline quarantined Y% of rows; the top reasons were ..." -->
@@ -46,6 +47,8 @@ flowchart LR
 | Gold | `gold_daily_zone_summary` | Trips, revenue, average fare, duration, speed and card tip rate per service, day and pickup zone. |
 | Gold | `gold_hourly_demand` | Trips per service, zone, day and hour: a time series ready for a demand-forecasting model. |
 | Ops | `dq_results` | One row per check per service-month per run: pass, warn, quarantined or fail. |
+| Ops | `ops_file_manifest` | Every raw trip file Auto Loader has found: path, size, modification time. |
+| Ops | `ops_ingest_log` | Files the pipeline has processed successfully, and in which run. |
 
 ## Data quality
 
@@ -76,6 +79,29 @@ version, and the failed check is still written to `dq_results` so you can see wh
 
 `sql/dq_dashboard.sql` has queries for a data-quality dashboard on top of `dq_results`.
 
+## Incremental runs with Auto Loader
+
+`notebooks/run_incremental.py` is the one to schedule. Each run:
+
+1. **Discovers.** Auto Loader lists the raw volume (`binaryFile` format, without reading
+   file contents) and appends every new trip file to `ops_file_manifest`. Its checkpoint
+   records each file exactly once, even if a run crashes halfway.
+2. **Processes.** Files in the manifest that aren't in `ops_ingest_log` go through the
+   normal pipeline with all its quality checks. Only after the run succeeds are they
+   added to the log. If a gate stops the run, they stay pending and are retried next time.
+
+Discovery and processing are separate on purpose. The usual pattern, processing inside
+Auto Loader's stream with `foreachBatch`, runs that code in a separate process on
+serverless compute, where this repo's code can't be imported. The month-level gates
+and reconciliation also need a whole batch, not a stream.
+
+A file re-uploaded under the same name (the TLC sometimes republishes a month with
+corrections) is picked up again only with **allow_overwrites** on. That's safe here
+because each month is replaced as a whole, never appended twice.
+
+Locally, `python scripts/run_local.py --incremental` does the same with a directory
+listing in place of Auto Loader.
+
 ## Run it on Databricks (Free Edition works)
 
 1. Sign up for [Databricks Free Edition](https://www.databricks.com/learn/free-edition).
@@ -87,7 +113,8 @@ version, and the failed check is still written to `dq_results` so you can see wh
    plus `taxi_zone_lookup.csv`. Upload them to the volume through **Catalog Explorer**.
    Free Edition can't download from the internet in code, so this step is manual.
 5. Run the rest of the notebook. To add or reprocess a month, set the **months** widget and run again.
-6. To schedule it: **Jobs & Pipelines → Create job**, add the notebook as a task.
+6. To run it on a schedule: **Jobs & Pipelines → Create job**, add `notebooks/run_incremental.py`
+   as a task, and set a schedule. Then new months only need to be uploaded to the volume.
 
 ## Run it locally
 
@@ -100,6 +127,7 @@ pip install -r requirements-dev.txt
 python scripts/download_data.py --months 2024-01 2024-02
 python scripts/run_local.py                  # Delta tables in data/lake (fetches Delta's jars once)
 python scripts/run_local.py --months 2024-02 # reprocess one month
+python scripts/run_local.py --incremental    # only files that are new since the last run
 python -m pytest                             # ~2 minutes, no download needed
 ```
 
@@ -130,7 +158,9 @@ src/lakehouse/
   quality.py    row rules, batch gates, dq_results
   gold.py       gold tables and reconciliation
   pipeline.py   run_pipeline(): the whole flow
-notebooks/run_pipeline.py   Databricks notebook
+  incremental.py  Auto Loader discovery, file manifest and ingest log, run_incremental()
+notebooks/run_pipeline.py      Databricks notebook: process chosen months
+notebooks/run_incremental.py   Databricks notebook: process only new files (schedule this one)
 scripts/                    download_data.py, run_local.py
 sql/dq_dashboard.sql        dashboard queries
 tests/                      fake TLC files with planted problems + tests

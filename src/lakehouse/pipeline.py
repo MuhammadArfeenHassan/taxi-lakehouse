@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 from pyspark.sql import SparkSession
 
-from .bronze import find_raw_files, load_bronze, load_zones
+from .bronze import RawFile, find_raw_files, load_bronze, load_zones
 from .gold import build_gold
 from .quality import MAX_QUARANTINE_RATE, DataQualityError, results_frame
 from .schema import SERVICES
@@ -66,15 +66,18 @@ def run_pipeline(
     services=SERVICES,
     run_id: str | None = None,
     max_quarantine_rate: float = MAX_QUARANTINE_RATE,
+    files: list[RawFile] | None = None,
 ) -> PipelineResult:
-    """Process ``months`` (default: every month found in ``raw_dir``).
+    """Process ``months`` (default: every month found in ``raw_dir``), or exactly ``files``
+    when given (that's how the incremental runner passes in what Auto Loader found).
 
     Safe to rerun: each run replaces the months it processes and leaves the others alone.
     Raises ``DataQualityError`` if a batch gate or reconciliation fails; the failed checks
     are still written to ``dq_results`` first, so you can see why.
     """
     run_id = run_id or datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:6]
-    files = find_raw_files(raw_dir, months, services)
+    if files is None:
+        files = find_raw_files(raw_dir, months, services)
     if not files:
         raise FileNotFoundError(f"No TLC files like yellow_tripdata_YYYY-MM.parquet in {raw_dir} for months {months}")
 
