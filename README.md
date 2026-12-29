@@ -10,13 +10,13 @@ duplicates, impossible trips, and the occasional broken month.
 - **Bronze → silver → gold** (medallion architecture) on Delta Lake
 - **Two sources unified**: yellow and green cabs report the same trips with different columns
 - **Schema drift handled**: renamed columns, changed types and new fees across years
-- **12 data-quality rules**: bad rows go to a quarantine table with the reasons, never silently dropped
+- **13 data-quality rules**: bad rows go to a quarantine table with the reasons, never silently dropped
 - **Quality gates**: a batch that looks broken stops the run before it reaches silver or gold
 - **Idempotent**: rerunning a month replaces it, so reruns never double-count
 - **Incremental with Auto Loader**: a scheduled run processes only files that are new since the last success
 - **Reconciliation**: gold has to add up to silver, or the run fails
 - **Every check logged** to a `dq_results` table, so quality can be tracked over time
-- **Tested**: 13 tests on fake files with known problems planted, run by GitHub Actions on every push
+- **Tested**: 14 tests on fake files with known problems planted, run by GitHub Actions on every push
 
 <!-- TODO after running on real data: add 2-3 lines with real numbers, e.g.
 "On January-March 2024 (X million trips), the pipeline quarantined Y% of rows; the top reasons were ..." -->
@@ -67,8 +67,17 @@ warn rules keep it in silver and tag it.
 | `dropoff_zone_known` | quarantine | Dropoff zone exists in the zone lookup |
 | `passenger_count_plausible` | warn | Driver-entered passenger count is 1-8 (often 0 in practice) |
 | `zone_identified` | warn | Pickup and dropoff are real NYC zones, not 'Unknown' or outside NYC |
-| `total_adds_up` | warn | Total equals the sum of its parts, within 5 cents |
+| `total_adds_up` | warn | Total equals the sum of its parts, within 5 cents (allowing for the vendor habits below) |
+| `extra_itemized` | warn | The $1 overnight or $2.50 rush-hour surcharge is in `extra`, not only in the total |
 | `payment_type_known` | warn | Payment type is a documented code |
+
+**A finding from the 2026 data.** The first version of `total_adds_up` failed on about 40% of
+yellow trips. Splitting the gap by vendor showed it wasn't bad data but two reporting habits:
+vendor 1's meters repeat the congestion, CBD and airport fees inside `extra` (every gap was
+exactly a sum of those fees, e.g. -$3.25 = $2.50 + $0.75), and vendor 2's meters often leave
+the $2.50 rush-hour or $1 overnight surcharge out of `extra` while still charging it in the total.
+The rule now accepts the first habit, the second is counted by its own `extra_itemized` rule, and
+gaps that neither explains still fail. Revenue in gold uses `total_amount`, so it was never affected.
 
 **Batch gates** run on each service-month before anything is written. If a month's file
 is empty, or more than 20% of its rows would be quarantined (which usually means the source

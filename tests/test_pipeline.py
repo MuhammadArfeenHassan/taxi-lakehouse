@@ -130,3 +130,32 @@ def test_missing_files_are_a_clear_error(spark, storage_factory, tmp_path):
     (tmp_path / "empty").mkdir()
     with pytest.raises(FileNotFoundError, match="No TLC files"):
         run_pipeline(spark, storage_factory(), str(tmp_path / "empty"))
+
+
+def test_total_adds_up_handles_vendor_fee_habits(spark):
+    """Patterns seen in the 2026 TLC files: vendor 1 repeats fees inside extra; vendor 2
+    sometimes leaves the rush-hour surcharge out of extra. Real gaps must still fail."""
+    from lakehouse.quality import ROW_RULES, apply_row_rules
+
+    rules = [r for r in ROW_RULES if r.name in ("total_adds_up", "extra_itemized")]
+    cols = "case string, fare_amount double, extra double, mta_tax double, tip_amount double, tolls_amount double, " \
+           "improvement_surcharge double, congestion_surcharge double, airport_fee double, cbd_congestion_fee double, " \
+           "ehail_fee double, total_amount double"
+    rows = [
+        # case,              fare, extra, mta, tip, tolls, impr, cong, airport, cbd, ehail, total
+        ("clean",            10.0, 1.0,  0.5, 2.0, 0.0, 1.0, 2.5, 0.0,  0.75, None, 17.75),
+        ("fees_in_extra",    10.0, 4.25, 0.5, 2.0, 0.0, 1.0, 2.5, 0.0,  0.75, None, 17.75),  # gap -3.25
+        ("airport_in_extra", 10.0, 5.25, 0.5, 0.0, 0.0, 1.0, 2.5, 1.75, 0.0,  None, 16.75),  # gap -4.25
+        ("rush_not_in_extra", 10.0, 0.0, 0.5, 0.0, 0.0, 1.0, 2.5, 0.0,  0.75, None, 17.25),  # gap +2.50
+        ("night_not_in_extra", 10.0, 0.0, 0.5, 0.0, 0.0, 1.0, 2.5, 0.0, 0.0,  None, 15.0),   # gap +1.00
+        ("unexplained",      10.0, 0.0,  0.5, 0.0, 0.0, 1.0, None, None, 0.6,  None, 19.6),   # gap +7.50
+        ("no_total",         10.0, 0.0,  0.5, 0.0, 0.0, 1.0, 2.5, 0.0,  0.0,  None, None),
+    ]
+    got = {r["case"]: set(r["_failed_rules"]) for r in apply_row_rules(spark.createDataFrame(rows, cols), rules).collect()}
+    assert got["clean"] == set()
+    assert got["fees_in_extra"] == set()
+    assert got["airport_in_extra"] == set()
+    assert got["rush_not_in_extra"] == {"extra_itemized"}
+    assert got["night_not_in_extra"] == {"extra_itemized"}
+    assert got["unexplained"] == {"total_adds_up"}
+    assert got["no_total"] == {"total_adds_up"}

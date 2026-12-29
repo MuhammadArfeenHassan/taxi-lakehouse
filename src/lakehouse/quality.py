@@ -36,6 +36,20 @@ class Rule:
     description: str
 
 
+# total_amount minus the sum of its parts (positive: the total has money no column explains).
+_GAP = (
+    "(total_amount - (fare_amount + coalesce(extra,0) + coalesce(mta_tax,0) + coalesce(tip_amount,0) "
+    "+ coalesce(tolls_amount,0) + coalesce(improvement_surcharge,0) + coalesce(congestion_surcharge,0) "
+    "+ coalesce(airport_fee,0) + coalesce(cbd_congestion_fee,0) + coalesce(ehail_fee,0)))"
+)
+# Fees that some meters (vendor 1 in 2026 data) also include in extra, so they're counted twice.
+_FEES_IN_EXTRA = "(coalesce(congestion_surcharge,0) + coalesce(cbd_congestion_fee,0) + coalesce(airport_fee,0))"
+# extra is 0 but the total holds exactly the overnight ($1) or rush-hour ($2.50) surcharge.
+_EXTRA_NOT_ITEMIZED = (
+    f"(coalesce(extra,0) = 0 AND coalesce(abs({_GAP} - 1) <= 0.05 OR abs({_GAP} - 2.5) <= 0.05, false))"
+)
+
+
 ROW_RULES = [
     Rule("pickup_present", "quarantine", "pickup_ts IS NOT NULL AND dropoff_ts IS NOT NULL",
          "Pickup and dropoff times are recorded"),
@@ -60,10 +74,14 @@ ROW_RULES = [
     Rule("zone_identified", "warn", "pickup_borough NOT IN ('Unknown', 'N/A') AND dropoff_borough NOT IN ('Unknown', 'N/A')",
          "Pickup and dropoff are real NYC zones, not 'Unknown' or outside NYC"),
     Rule("total_adds_up", "warn",
-         "abs(total_amount - (fare_amount + coalesce(extra,0) + coalesce(mta_tax,0) + coalesce(tip_amount,0) "
-         "+ coalesce(tolls_amount,0) + coalesce(improvement_surcharge,0) + coalesce(congestion_surcharge,0) "
-         "+ coalesce(airport_fee,0) + coalesce(cbd_congestion_fee,0) + coalesce(ehail_fee,0))) <= 0.05",
-         "Total equals the sum of its parts, within 5 cents"),
+         f"coalesce(abs({_GAP}) <= 0.05, false) "
+         f"OR coalesce(abs({_GAP} + {_FEES_IN_EXTRA}) <= 0.05, false) "
+         f"OR {_EXTRA_NOT_ITEMIZED}",
+         "Total equals the sum of its parts within 5 cents. Two vendor habits also pass: congestion, "
+         "CBD and airport fees repeated inside extra (vendor 1), and a rush-hour or overnight "
+         "surcharge left out of extra, which extra_itemized counts on its own"),
+    Rule("extra_itemized", "warn", f"NOT {_EXTRA_NOT_ITEMIZED}",
+         "The $1 overnight or $2.50 rush-hour surcharge is in extra, not only in the total"),
     Rule("payment_type_known", "warn", "payment_type BETWEEN 0 AND 6",
          "Payment type is a documented code"),
 ]
