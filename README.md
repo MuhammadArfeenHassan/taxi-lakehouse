@@ -18,8 +18,10 @@ duplicates, impossible trips, and the occasional broken month.
 - **Every check logged** to a `dq_results` table, so quality can be tracked over time
 - **Tested**: 14 tests on fake files with known problems planted, run by GitHub Actions on every push
 
-<!-- TODO after running on real data: add 2-3 lines with real numbers, e.g.
-"On January-March 2024 (X million trips), the pipeline quarantined Y% of rows; the top reasons were ..." -->
+**On real data** (July-October 2026, 15.3 million trips, run on Databricks Free Edition): the pipeline
+removed 88,587 duplicate trips, quarantined 249,052 rows (1.6%, three-quarters of them trips that end
+before they start), and found that a fee check failing on 41% of yellow trips was caused by two meter
+vendors reporting fees differently, not by bad data. [Findings](#findings-from-real-data-july-october-2026).
 
 ## How it works
 
@@ -71,13 +73,8 @@ warn rules keep it in silver and tag it.
 | `extra_itemized` | warn | The $1 overnight or $2.50 rush-hour surcharge is in `extra`, not only in the total |
 | `payment_type_known` | warn | Payment type is a documented code |
 
-**A finding from the 2026 data.** The first version of `total_adds_up` failed on about 40% of
-yellow trips. Splitting the gap by vendor showed it wasn't bad data but two reporting habits:
-vendor 1's meters repeat the congestion, CBD and airport fees inside `extra` (every gap was
-exactly a sum of those fees, e.g. -$3.25 = $2.50 + $0.75), and vendor 2's meters often leave
-the $2.50 rush-hour or $1 overnight surcharge out of `extra` while still charging it in the total.
-The rule now accepts the first habit, the second is counted by its own `extra_itemized` rule, and
-gaps that neither explains still fail. Revenue in gold uses `total_amount`, so it was never affected.
+The `total_adds_up` rule and the new `extra_itemized` rule came out of the first real run;
+see [Findings](#findings-from-real-data-july-october-2026).
 
 **Batch gates** run on each service-month before anything is written. If a month's file
 is empty, or more than 20% of its rows would be quarantined (which usually means the source
@@ -87,6 +84,56 @@ version, and the failed check is still written to `dq_results` so you can see wh
 **Reconciliation**: after gold is rebuilt, its trip counts and revenue must match silver.
 
 `sql/dq_dashboard.sql` has queries for a data-quality dashboard on top of `dq_results`.
+
+## Findings from real data (July-October 2026)
+
+Yellow and green TLC files for July-October 2026, processed in one run on Databricks Free Edition.
+
+| | Rows |
+|---|---:|
+| Raw trips loaded (bronze) | 15,287,122 |
+| Duplicate trips removed (yellow) | 88,587 |
+| Quarantined | 249,052 (1.6%) |
+| Clean trips in silver | 14,949,483 |
+| Batch gates triggered | 0 |
+
+**What gets quarantined.** The biggest reason by far is yellow trips whose dropoff is at or
+before the pickup: 187,502 trips, about 1.25% of yellow every month. Next are negative fares or
+totals (60,401 yellow, mostly refunds and voids). Everything else is in the hundreds.
+
+**Duplicates are growing.** The share of exact duplicate yellow trips rose every month:
+0.38% in July, 0.58% in August, 0.65% in September, 0.70% in October. That's the kind of
+trend `dq_results` is there to catch; worth watching in later months.
+
+**A fee check that was wrong, not the data.** `total_adds_up` checks that `total_amount`
+equals the sum of its fee columns. In the first run it failed on **41.3%** of yellow trips,
+far too many to be real errors. Grouping the gap (total minus the sum of the parts) by
+vendor showed it came in exact fee amounts, split cleanly by meter vendor:
+
+| Vendor | Gap | What it means |
+|---|---|---|
+| 1 | -$3.25, -$2.50, -$5.25, -$2.00 ... | The congestion ($2.50), CBD ($0.75) and airport fees are in their own columns *and* inside `extra`, so they're counted twice |
+| 2 | +$2.50, +$1.00 | `extra` is 0 but the total includes the rush-hour ($2.50) or overnight ($1) surcharge |
+| 2 | +$3.50 to +$12.50 | Fee columns are mostly empty (null), so the total can't be checked against them |
+
+The rule now accepts vendor 1's habit; vendor 2's missing surcharge gets its own warning,
+`extra_itemized`, so it's still visible; and gaps that neither explains still fail.
+
+| Yellow trips, Jul-Oct 2026 (15.0M checked) | Before | After |
+|---|---:|---:|
+| `total_adds_up` failing | 6,207,026 (41.3%) | 1,190,980 (7.9%) |
+| Accepted as vendor 1's fee habit | | 2,147,647 (14.3%) |
+| Moved to `extra_itemized` (vendor 2) | | 2,868,399 (19.1%) |
+
+The 2,147,647 trips the new rule accepts match the vendor 1 gap rows from the diagnostic
+query, a good sign the fix covers exactly that habit and nothing else. Gold revenue comes from
+`total_amount`, so dashboards were right throughout; what changed is that the warning now
+points at the trips that really don't add up.
+
+**Still open.** Green trips fail `total_adds_up` about 20% of the time and the fix barely moved
+that (19.9% to 19.7%), so green has its own reporting pattern that hasn't been worked out yet.
+About 18% of green trips also have an undocumented `payment_type`. Both are warnings, so the
+trips stay in silver.
 
 ## Incremental runs with Auto Loader
 
